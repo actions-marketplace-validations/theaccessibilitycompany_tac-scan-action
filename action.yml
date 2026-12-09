@@ -1,0 +1,193 @@
+name: 'The Accessibility Company scan'
+description: 'Scan a deploy preview for accessibility issues and fail the pull request when it adds new ones'
+author: 'The Accessibility Company'
+branding:
+  icon: 'eye'
+  color: 'blue'
+inputs:
+  tac-token:
+    description: 'Webhook token from The Accessibility Company (app.theaccessibility.company → Settings → Connections → Webhook tokens)'
+    required: true
+  url:
+    description: 'Deploy preview URL to scan'
+    required: true
+  api-base:
+    description: 'API base URL'
+    required: false
+    default: 'https://app.theaccessibility.company'
+  fail-on-severity:
+    description: 'Minimum severity to fail the gate (critical, serious, moderate, minor)'
+    required: false
+    default: 'serious'
+  max-new:
+    description: 'Max new findings at/above fail-on-severity before failing (default: 0)'
+    required: false
+    default: '0'
+  comment:
+    description: 'Post a summary comment on the PR (default: true)'
+    required: false
+    default: 'true'
+  timeout:
+    description: 'Scan timeout in seconds'
+    required: false
+    default: '300'
+outputs:
+  exit-code:
+    description: '0 the gate passed, 1 the gate failed, 2 an error or a failed scan'
+    value: ${{ steps.tac-scan.outputs.exit-code }}
+  summary-file:
+    description: 'Path to the JSON summary (absent when the scan could not run)'
+    value: ${{ steps.tac-scan.outputs.summary-file }}
+runs:
+  using: 'composite'
+  steps:
+    # Inputs reach the script as environment variables, never as ${{ }}
+    # inside it, so a value cannot become shell. The token is read from
+    # TAC_TOKEN and the URL from TAC_SCAN_URL, so neither is on the command line.
+    - name: Run the scan
+      id: tac-scan
+      shell: bash
+      env:
+        TAC_TOKEN: ${{ inputs.tac-token }}
+        TAC_SCAN_URL: ${{ inputs.url }}
+        TAC_API_BASE: ${{ inputs.api-base }}
+        TAC_FAIL_ON: ${{ inputs.fail-on-severity }}
+        TAC_MAX_NEW: ${{ inputs.max-new }}
+        TAC_TIMEOUT: ${{ inputs.timeout }}
+      run: |
+        summary="$RUNNER_TEMP/tac-scan-summary.json"
+        rm -f "$summary"
+        set +e
+        npx --yes @theaccessibilitycompany/scan-ci@1 \
+          --api-base "$TAC_API_BASE" \
+          --fail-on "$TAC_FAIL_ON" \
+          --max-new "$TAC_MAX_NEW" \
+          --timeout "$TAC_TIMEOUT" \
+          --summary-file "$summary"
+        code=$?
+        set -e
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        if [ -f "$summary" ]; then echo "summary-file=$summary" >> "$GITHUB_OUTPUT"; fi
+        # The gate's own exit code fails this step, whatever the comment setting
+        exit "$code"
+
+    - name: Comment on PR
+      if: ${{ !cancelled() && inputs.comment == 'true' && github.event_name == 'pull_request' && steps.tac-scan.outputs.summary-file != '' }}
+      uses: actions/github-script@v7
+      env:
+        TAC_SUMMARY_FILE: ${{ steps.tac-scan.outputs.summary-file }}
+        TAC_API_BASE: ${{ inputs.api-base }}
+      with:
+        script: |
+          const fs = require('fs');
+          const MARKER = '<!-- tac-scan -->';
+          const summary = JSON.parse(fs.readFileSync(process.env.TAC_SUMMARY_FILE, 'utf-8'));
+          // A table cell: a selector can hold a pipe or a backtick
+          const cell = (value) => String(value).replace(/\|/g, '\\|').replace(/`/g, "'");
+
+          const gate = summary.gate;
+          const verdict = summary.verdict;
+          const delta = verdict.delta;
+
+          const icon = gate.passed ? '✅' : '❌';
+          const status = gate.passed ? 'PASS' : 'FAIL';
+
+          let body = `${MARKER}\n### ${icon} The Accessibility Company scan: ${status}\n\n`;
+          body += `${gate.reason}\n\n`;
+          body += `| | Count |\n|---|---|\n`;
+          body += `| Violations | ${verdict.absolute.violationCount} |\n`;
+          body += `| Incomplete | ${verdict.absolute.incompleteCount} |\n`;
+          body += `| Pass | ${verdict.absolute.passCount} |\n`;
+
+          if (delta) {
+            body += `\n### Change from the baseline\n`;
+            body += `| | Count |\n|---|---|\n`;
+            body += `| New | ${delta.newCount} |\n`;
+            body += `| Fixed | ${delta.fixedCount} |\n`;
+            body += `| Persisting | ${delta.persistingCount} |\n`;
+          }
+
+          if (verdict.findings && verdict.findings.length > 0) {
+            const max = Math.min(verdict.findings.length, 10);
+            body += `\n<details><summary>Findings (${verdict.findings.length})</summary>\n\n`;
+            body += `| Rule | Impact | Selector | WCAG |\n|---|---|---|---|\n`;
+            for (let i = 0; i < max; i++) {
+              const f = verdict.findings[i];
+              const link = f.understandingUrl
+                ? `[${f.wcagCriteria.join(', ')}](${f.understandingUrl})`
+                : f.wcagCriteria.join(', ');
+              body += `| ${cell(f.ruleId)} | ${cell(f.impact)} | \`${cell(f.selector)}\` | ${link} |\n`;
+            }
+            if (verdict.findings.length > max) {
+              body += `| ... | ... | ... | _+${verdict.findings.length - max} more_ |\n`;
+            }
+            body += `\n</details>\n`;
+          }
+
+          if (verdict.screenReader) {
+            const sr = verdict.screenReader;
+            const c = sr.change;
+            const srSummary = c
+              ? (c.addedCount === 0 && c.removedCount === 0
+                  ? `Virtual screen reader diff: no text changes (${sr.lineCount} lines)`
+                  : `Virtual screen reader diff: +${c.addedCount} / -${c.removedCount} lines`)
+              : `Virtual screen reader snapshot (${sr.lineCount} lines, first scan)`;
+            body += `\n<details><summary>${srSummary}</summary>\n\n`;
+            if (c && (c.addedCount > 0 || c.removedCount > 0)) {
+              const safeDiffLine = (text) => String(text).replace(/```/g, "'''").replace(/\r?\n/g, ' ');
+              body += '```diff\n';
+              for (const line of (c.removed || []).slice(0, 15)) {
+                body += `- ${safeDiffLine(line)}\n`;
+              }
+              for (const line of (c.added || []).slice(0, 15)) {
+                body += `+ ${safeDiffLine(line)}\n`;
+              }
+              if (c.removedCount > 15 || c.addedCount > 15) {
+                body += `@@ showing up to 15 removed and 15 added of +${c.addedCount}/-${c.removedCount} total @@\n`;
+              }
+              body += '```\n';
+              if (sr.humanVerdicts && sr.humanVerdicts.length > 0) {
+                body += `\n**Prior human Review verdicts on this page** (re-check if this change affects them):\n`;
+                for (const hv of sr.humanVerdicts.slice(0, 6)) {
+                  const matchNote = hv.matchedChangedLine ? ' _(near changed line)_' : '';
+                  body += `- WCAG ${cell(hv.criterion)} (${cell(hv.result)})${matchNote}: ${cell(hv.question)}\n`;
+                }
+              }
+            } else if (c) {
+              body += `No virtual screen reader phrasing changed compared to the baseline scan.\n`;
+            } else {
+              body += `Baseline transcript not yet available; future PRs on this page will show a line-by-line diff.\n`;
+            }
+            if (sr.truncated) {
+              body += `\n_Transcript was truncated (${cell(sr.truncatedReason || 'limit')})._\n`;
+            }
+            body += `\n_Virtual screen reader: a model of what a screen reader is given, not a test with JAWS, NVDA, or VoiceOver. Advisory only._\n`;
+            body += `\n</details>\n`;
+          }
+
+          body += `\n---\n_View full results in [The Accessibility Company](${process.env.TAC_API_BASE})_`;
+
+          // Update this action's earlier comment, found by its marker, or create one
+          const comments = await github.paginate(github.rest.issues.listComments, {
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            issue_number: context.issue.number,
+            per_page: 100,
+          });
+          const existing = comments.find((c) => c.body && c.body.includes(MARKER));
+
+          if (existing) {
+            await github.rest.issues.updateComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: existing.id,
+              body,
+            });
+          } else {
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
+          }
